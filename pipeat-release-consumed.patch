@@ -1,0 +1,49 @@
+--- a/pipeat.go	2026-12-08 00:47:51.355727822 -0700
++++ b/pipeat.go	2026-12-08 00:47:51.432727822 -0700
+@@ -14,6 +14,7 @@
+ 	"os"
+ 	"sort"
+ 	"sync"
++	"syscall"
+ )
+ 
+ // Used to track write ahead areas of a file. That is, areas where there is a
+@@ -39,6 +40,7 @@
+ 	endln     int64
+ 	ahead     spans
+ 	readeroff int64 // offset where Read() last read
++	released  int64 // disk blocks before this offset were freed
+ 	writeroff int64 // file offset allowed for the writer in sync mode
+ 	readed    int64 // size readed as bytes, useful for stats
+ 	written   int64 // size written as bytes, useful for stats
+@@ -257,11 +259,30 @@
+ 		r.f.dataLock.Lock()
+ 		defer r.f.dataLock.Unlock()
+ 		r.f.readeroff = r.f.readeroff + int64(n)
++		// X2: Read is the sequential consumer (a cloud upload), which never goes back. Give the consumed
++		// blocks back so the temporary file does not grow to the size of the transfer.
++		r.f.release(r.f.readeroff)
+ 	}
+ 	trace("end read", n, err)
+ 	return n, err
+ }
+ 
++// release frees the disk blocks before end, in steps of 1 MiB. The file keeps its length and offsets. Where the
++// filesystem cannot punch holes it does nothing.
++func (f *pipeFile) release(end int64) {
++	end &^= 1<<20 - 1
++	if end <= f.released {
++		return
++	}
++	if conn, err := f.File.SyscallConn(); err == nil {
++		_ = conn.Control(func(fd uintptr) {
++			// FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
++			_ = syscall.Fallocate(int(fd), 0x02|0x01, f.released, end-f.released)
++		})
++	}
++	f.released = end
++}
++
+ // GetReadedBytes returns the bytes readed
+ func (r *PipeReaderAt) GetReadedBytes() int64 {
+ 	r.f.dataLock.RLock()

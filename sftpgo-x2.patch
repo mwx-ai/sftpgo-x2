@@ -1,0 +1,211 @@
+diff --git a/internal/common/transfer.go b/internal/common/transfer.go
+index 93e91b8..67485d1 100644
+--- a/internal/common/transfer.go
++++ b/internal/common/transfer.go
+@@ -63,6 +63,7 @@ type BaseTransfer struct {
+ 	sync.Mutex
+ 	errAbort    error
+ 	ErrTransfer error
++	X2          *X2Slot // X2: the upload slot this transfer holds
+ }
+ 
+ // NewBaseTransfer returns a new BaseTransfer and adds it to the given connection
+@@ -391,6 +392,11 @@ func (t *BaseTransfer) checkUploadOutsideHomeDir(err error) int {
+ // we try to delete the temporary file
+ func (t *BaseTransfer) Close() error {
+ 	defer t.Connection.RemoveTransfer(t)
++	defer func() {
++		if t.X2 != nil {
++			t.X2.Release(t.ErrTransfer != nil)
++		}
++	}()
+ 
+ 	var err error
+ 	numFiles := t.getUploadedFiles()
+diff --git a/internal/common/x2.go b/internal/common/x2.go
+new file mode 100644
+index 0000000..8f73a4c
+--- /dev/null
++++ b/internal/common/x2.go
+@@ -0,0 +1,105 @@
++// X2 modification of SFTPGo (2026-12-08): upload limits the stock settings cannot express.
++
++package common
++
++import (
++	"errors"
++	"os"
++	"strconv"
++	"sync"
++
++	"github.com/drakkan/sftpgo/v2/internal/dataprovider"
++)
++
++var x2 = struct {
++	sync.Mutex
++	total  int
++	groups map[string]int
++	users  map[string]*x2Usage
++}{groups: map[string]int{}, users: map[string]*x2Usage{}}
++
++// x2Usage is what one account's uploads have written since it last had none running: base was on record then.
++type x2Usage struct {
++	active      int
++	base, bytes int64
++}
++
++// X2Slot is one running upload.
++type X2Slot struct {
++	group, user    string
++	usage          *x2Usage
++	bytes, replace int64
++}
++
++var errX2Busy = errors.New("too many uploads are running")
++
++func x2Limit(name string, fallback int) int {
++	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n > 0 {
++		return n
++	}
++	return fallback
++}
++
++// X2Acquire takes one of the server's upload slots (X2_MAX_TRANSFERS) for the account's group, which may hold at
++// most X2_MAX_GROUP_TRANSFERS of them. It is atomic, unlike a count followed by a later registration.
++func X2Acquire(group, user string) (*X2Slot, error) {
++	if group == "" {
++		group = user
++	}
++	x2.Lock()
++	defer x2.Unlock()
++
++	if x2.total >= x2Limit("X2_MAX_TRANSFERS", 8) || x2.groups[group] >= x2Limit("X2_MAX_GROUP_TRANSFERS", 3) {
++		return nil, errX2Busy
++	}
++	usage := x2.users[user]
++	if usage == nil {
++		_, size, _, _, err := dataprovider.GetUsedQuota(user)
++		if err != nil {
++			return nil, err
++		}
++		usage = &x2Usage{base: size}
++		x2.users[user] = usage
++	}
++	usage.active++
++	x2.total++
++	x2.groups[group]++
++	return &X2Slot{group: group, user: user, usage: usage}, nil
++}
++
++// Replaces records the size of the file this upload overwrites.
++func (s *X2Slot) Replaces(size int64) {
++	x2.Lock()
++	defer x2.Unlock()
++
++	s.replace = size
++	s.usage.bytes -= size
++}
++
++// Charge adds written bytes and reports whether all of the account's uploads together still fit in quota. Stock
++// SFTPGo gives every upload the whole remaining quota and compares the sum only once a minute.
++func (s *X2Slot) Charge(n int, quota int64) bool {
++	x2.Lock()
++	defer x2.Unlock()
++
++	s.bytes += int64(n)
++	s.usage.bytes += int64(n)
++	return quota <= 0 || s.usage.base+s.usage.bytes <= quota
++}
++
++// Release returns the slot. A failed upload stored nothing, so its bytes are given back.
++func (s *X2Slot) Release(failed bool) {
++	x2.Lock()
++	defer x2.Unlock()
++
++	if failed {
++		s.usage.bytes += s.replace - s.bytes
++	}
++	x2.total--
++	if x2.groups[s.group]--; x2.groups[s.group] <= 0 {
++		delete(x2.groups, s.group)
++	}
++	if s.usage.active--; s.usage.active <= 0 {
++		delete(x2.users, s.user)
++	}
++}
+diff --git a/internal/sftpd/handler.go b/internal/sftpd/handler.go
+index dfbd180..7be6862 100644
+--- a/internal/sftpd/handler.go
++++ b/internal/sftpd/handler.go
+@@ -126,7 +126,25 @@ func (c *Connection) Filewrite(request *sftp.Request) (io.WriterAt, error) {
+ 	return c.handleFilewrite(request)
+ }
+ 
++// handleFilewrite (X2) holds an upload slot for as long as the file is open for writing.
+ func (c *Connection) handleFilewrite(request *sftp.Request) (sftp.WriterAtReaderAt, error) {
++	slot, err := common.X2Acquire(c.User.AdditionalInfo, c.User.Username)
++	if err != nil {
++		c.Log(logger.LevelInfo, "denying file write: %v", err)
++		return nil, c.GetPermissionDeniedError()
++	}
++	w, err := c.x2Filewrite(request)
++	t, ok := w.(*transfer)
++	if err != nil || !ok {
++		slot.Release(true)
++		return w, err
++	}
++	slot.Replaces(t.GetTruncatedSize())
++	t.X2 = slot
++	return w, nil
++}
++
++func (c *Connection) x2Filewrite(request *sftp.Request) (sftp.WriterAtReaderAt, error) {
+ 	c.UpdateLastActivity()
+ 	updateRequestPaths(request)
+ 
+diff --git a/internal/sftpd/server.go b/internal/sftpd/server.go
+index d74dce4..c28063a 100644
+--- a/internal/sftpd/server.go
++++ b/internal/sftpd/server.go
+@@ -400,6 +400,14 @@ func (c *Configuration) startServing(configDir string) (chan error, error) {
+ 	}
+ 	c.configureKeyboardInteractiveAuth(serverConfig)
+ 	c.configureLoginBanner(serverConfig, configDir)
++	// X2: AGPL section 13. Every user is told this build is modified and where its source is.
++	source := os.Getenv("X2_SOURCE_URL")
++	if source == "" {
++		return nil, errors.New("X2_SOURCE_URL must be set to where the source of this modified SFTPGo is offered")
++	}
++	notice := "This server runs SFTPGo 2.7.6 (AGPL-3.0), modified by X2 on 2026-12-08. Source: " + source + "\n"
++	serverConfig.BannerCallback = func(_ ssh.ConnMetadata) string { return notice }
++	serverConfig.ServerVersion += "_x2-modified"
+ 	c.checkSSHCommands()
+ 
+ 	exitChannel := make(chan error, 1)
+diff --git a/internal/sftpd/sftpd.go b/internal/sftpd/sftpd.go
+index eb9d4f7..3b96eb3 100644
+--- a/internal/sftpd/sftpd.go
++++ b/internal/sftpd/sftpd.go
+@@ -28,7 +28,7 @@ import (
+ 
+ const (
+ 	logSender        = "sftpd"
+-	handshakeTimeout = 2 * time.Minute
++	handshakeTimeout = 30 * time.Second // X2: was 2 minutes
+ )
+ 
+ var (
+diff --git a/internal/sftpd/transfer.go b/internal/sftpd/transfer.go
+index f9f068a..0203adc 100644
+--- a/internal/sftpd/transfer.go
++++ b/internal/sftpd/transfer.go
+@@ -148,6 +148,9 @@ func (t *transfer) WriteAt(p []byte, off int64) (n int, err error) {
+ 	if err == nil {
+ 		err = t.CheckWrite()
+ 	}
++	if err == nil && t.X2 != nil && !t.X2.Charge(n, t.Connection.User.QuotaSize) {
++		err = t.Connection.GetQuotaExceededError()
++	}
+ 	if err != nil {
+ 		t.TransferError(err)
+ 		err = t.ConvertError(err)
